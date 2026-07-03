@@ -1,0 +1,6 @@
+gradio>=4.44
+pypdf>=4.0
+pdfplumber>=0.11
+python-docx>=1.1
+python-pptx>=0.6.23
+openpyxl>=3.1
