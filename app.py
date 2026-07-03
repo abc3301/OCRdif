@@ -701,17 +701,110 @@ def json_result(path: Path, text: str, side: str, options: dict[str, Any]) -> st
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
-def write_package(task_id: str, side: str, source: Path, markdown: str, json_text: str, result: CompareResult) -> str:
+def export_pdf_images(source: Path, max_pages: int = 1000) -> list[Path]:
+    if source.suffix.lower() != ".pdf" or not PDFTOPPM_EXE.exists():
+        return []
+    max_pages = max(1, int(max_pages or 1))
+    image_dir = WORK_DIR / "package_images" / f"{source.stem}_{source.stat().st_mtime_ns}_p{max_pages}"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(image_dir.glob("page-*.png"))
+    if len(existing) >= max_pages:
+        return existing[:max_pages]
+    prefix = image_dir / "page"
+    command = [
+        str(PDFTOPPM_EXE),
+        "-png",
+        "-r",
+        "160",
+        "-f",
+        "1",
+        "-l",
+        str(max_pages),
+        str(source),
+        str(prefix),
+    ]
+    completed = subprocess.run(command, capture_output=True, text=True, timeout=90)
+    if completed.returncode != 0:
+        return []
+    return sorted(image_dir.glob("page-*.png"))[:max_pages]
+
+
+def build_content_list(path: Path, text: str, image_names: list[str]) -> list[dict[str, Any]]:
+    content: list[dict[str, Any]] = []
+    cleaned = text.strip()
+    if cleaned:
+        content.append(
+            {
+                "type": "text",
+                "page_idx": 0,
+                "text": cleaned,
+                "source": path.name,
+            }
+        )
+    for index, image_name in enumerate(image_names):
+        content.append(
+            {
+                "type": "image",
+                "page_idx": index,
+                "img_path": image_name,
+                "source": path.name,
+            }
+        )
+    return content
+
+
+def write_package(
+    task_id: str,
+    side: str,
+    source: Path,
+    markdown: str,
+    json_text: str,
+    result: CompareResult,
+    max_pages: int = 1000,
+) -> str:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     package_path = OUTPUT_DIR / f"{task_id}_{side}.zip"
+    base_name = source.stem
+    image_paths = export_pdf_images(source, max_pages=max_pages)
+    image_names = [f"images/{path.name}" for path in image_paths]
+    structure = json.loads(json_text)
+    compare_summary = asdict(result)
+    content_list = build_content_list(source, structure.get("blocks", [{}])[0].get("text", ""), image_names)
+    source_meta = {"name": source.name, "suffix": source.suffix.lower(), "size": source.stat().st_size}
+    middle_payload = {
+        "source": source_meta,
+        "side": side,
+        "task_id": task_id,
+        "structure": structure,
+        "content_list": content_list,
+        "compare_summary": compare_summary,
+    }
+    model_payload = {
+        "task_id": task_id,
+        "side": side,
+        "file": source_meta,
+        "parser": "local-text-layer",
+        "ocr_service": None,
+        "diff_engine": "difflib.SequenceMatcher",
+        "visual_locator": "pdfplumber",
+    }
     with zipfile.ZipFile(package_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(f"{base_name}.md", markdown)
+        archive.writestr(f"{base_name}_content_list.json", json.dumps(content_list, ensure_ascii=False, indent=2))
+        archive.writestr(f"{base_name}_middle.json", json.dumps(middle_payload, ensure_ascii=False, indent=2))
+        archive.writestr(f"{base_name}_model.json", json.dumps(model_payload, ensure_ascii=False, indent=2))
         archive.writestr(f"{side}_result.md", markdown)
         archive.writestr(f"{side}_structure.json", json_text)
-        archive.writestr("compare_summary.json", json.dumps(asdict(result), ensure_ascii=False, indent=2))
-        archive.writestr(
-            "source_meta.json",
-            json.dumps({"name": source.name, "suffix": source.suffix.lower(), "size": source.stat().st_size}, ensure_ascii=False, indent=2),
-        )
+        archive.writestr("compare_summary.json", json.dumps(compare_summary, ensure_ascii=False, indent=2))
+        archive.writestr("source_meta.json", json.dumps(source_meta, ensure_ascii=False, indent=2))
+        if source.suffix.lower() == ".pdf":
+            archive.write(source, f"{base_name}_origin.pdf")
+            archive.write(source, f"{base_name}_layout.pdf")
+            archive.write(source, f"{base_name}_span.pdf")
+        else:
+            archive.write(source, f"{base_name}_origin{source.suffix.lower()}")
+        for image_path, image_name in zip(image_paths, image_names):
+            archive.write(image_path, image_name)
     return str(package_path)
 
 
@@ -785,8 +878,8 @@ def run_compare(
     md_b = markdown_result(path_b, text_b, "文件 B 转换结果")
     json_a = json_result(path_a, text_a, "A", options)
     json_b = json_result(path_b, text_b, "B", options)
-    package_a = write_package(result.task_id, "file_a", path_a, md_a, json_a, result)
-    package_b = write_package(result.task_id, "file_b", path_b, md_b, json_b, result)
+    package_a = write_package(result.task_id, "file_a", path_a, md_a, json_a, result, max_pages=max_pages)
+    package_b = write_package(result.task_id, "file_b", path_b, md_b, json_b, result, max_pages=max_pages)
     done_message = f"Done: {result.elapsed_ms} ms · {result.task_id}"
     preview_a = paper_html(text_a, [], "a", path_a, max_pages=max_pages)
     preview_b = paper_html(text_b, [], "b", path_b, max_pages=max_pages)
